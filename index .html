@@ -1,0 +1,296 @@
+<?php
+session_start();
+// --- CONFIG ---
+$db_file = __DIR__ . '/league_db.sqlite';
+$default_admin_user = 'admin';
+$default_admin_pass = 'admin123'; // change this ASAP
+
+// --- INIT DB if needed ---
+if (!file_exists($db_file)) {
+    $db = new SQLite3($db_file);
+    $db->exec("
+      CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE,
+        password_hash TEXT,
+        is_admin INTEGER DEFAULT 0
+      );
+    ");
+    $db->exec("
+      CREATE TABLE IF NOT EXISTS teams (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT UNIQUE
+      );
+    ");
+    $db->exec("
+      CREATE TABLE IF NOT EXISTS matches (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        home_team INTEGER,
+        away_team INTEGER,
+        score_home INTEGER,
+        score_away INTEGER
+      );
+    ");
+    // create default admin
+    $pw = password_hash($default_admin_pass, PASSWORD_DEFAULT);
+    $db->exec("INSERT OR IGNORE INTO users(username,password_hash,is_admin) VALUES (
+      '$default_admin_user','$pw',1
+    );");
+    // no output — continue
+} else {
+    $db = new SQLite3($db_file);
+}
+
+// --- FUNCTIONS ---
+function is_logged_in_admin() {
+    return !empty($_SESSION['is_admin']);
+}
+function redirect($url) {
+    header("Location: $url");
+    exit;
+}
+function generate_schedule($team_ids) {
+    $ids = $team_ids;
+    $n = count($ids);
+    if ($n % 2 === 1) {
+        $ids[] = null; $n++;
+    }
+    $rounds = [];
+    for ($r = 0; $r < $n - 1; $r++) {
+        for ($i = 0; $i < $n/2; $i++) {
+            $a = $ids[$i];
+            $b = $ids[$n - 1 - $i];
+            if ($a !== null && $b !== null) {
+                $rounds[] = ['home'=>$a, 'away'=>$b];
+            }
+        }
+        $last = array_pop($ids);
+        array_splice($ids, 1, 0, [$last]);
+    }
+    return $rounds;
+}
+
+// --- HANDLE POSTS ---
+// Login
+if (isset($_POST['action']) && $_POST['action'] === 'login') {
+    $u = $_POST['username'] ?? '';
+    $p = $_POST['password'] ?? '';
+    $stmt = $db->prepare('SELECT * FROM users WHERE username = :u LIMIT 1');
+    $stmt->bindValue(':u', $u, SQLITE3_TEXT);
+    $res = $stmt->execute();
+    $row = $res->fetchArray(SQLITE3_ASSOC);
+    if ($row && password_verify($p, $row['password_hash'])) {
+        $_SESSION['user_id'] = $row['id'];
+        $_SESSION['is_admin'] = (bool)$row['is_admin'];
+        redirect($_SERVER['PHP_SELF']);
+    } else {
+        $error = "Invalid login.";
+    }
+}
+
+// Logout
+if (isset($_POST['action']) && $_POST['action'] === 'logout') {
+    session_destroy();
+    redirect($_SERVER['PHP_SELF']);
+}
+
+// Add team (admin)
+if (is_logged_in_admin() && isset($_POST['action']) && $_POST['action'] === 'add_team') {
+    $nm = trim($_POST['team_name'] ?? '');
+    if ($nm !== '') {
+        $stmt = $db->prepare("INSERT OR IGNORE INTO teams(name) VALUES (:n)");
+        $stmt->bindValue(':n', $nm, SQLITE3_TEXT);
+        $stmt->execute();
+    }
+    redirect($_SERVER['PHP_SELF']);
+}
+
+// Generate schedule (admin)
+if (is_logged_in_admin() && isset($_POST['action']) && $_POST['action'] === 'gen_sched') {
+    // fetch team ids
+    $teams = [];
+    $res = $db->query("SELECT id FROM teams");
+    while ($r = $res->fetchArray(SQLITE3_ASSOC)) {
+        $teams[] = $r['id'];
+    }
+    // clear matches
+    $db->exec("DELETE FROM matches");
+    $sched = generate_schedule($teams);
+    $ins = $db->prepare("INSERT INTO matches(home_team,away_team,score_home,score_away) VALUES (:h,:a,NULL,NULL)");
+    foreach ($sched as $m) {
+        $ins->bindValue(':h', $m['home'], SQLITE3_INTEGER);
+        $ins->bindValue(':a', $m['away'], SQLITE3_INTEGER);
+        $ins->execute();
+    }
+    redirect($_SERVER['PHP_SELF']);
+}
+
+// Save match results (admin)
+if (is_logged_in_admin() && isset($_POST['action']) && $_POST['action'] === 'save_res') {
+    $mid = (int)($_POST['match_id'] ?? 0);
+    $sh = (int)($_POST['score_home']);
+    $sa = (int)($_POST['score_away']);
+    $stmt = $db->prepare("UPDATE matches SET score_home=:sh, score_away=:sa WHERE id=:id");
+    $stmt->bindValue(':sh', $sh, SQLITE3_INTEGER);
+    $stmt->bindValue(':sa', $sa, SQLITE3_INTEGER);
+    $stmt->bindValue(':id', $mid, SQLITE3_INTEGER);
+    $stmt->execute();
+    redirect($_SERVER['PHP_SELF']);
+}
+
+// --- LOAD DATA for display ---
+$teams = [];
+$resT = $db->query("SELECT * FROM teams");
+while ($r = $resT->fetchArray(SQLITE3_ASSOC)) {
+    $teams[$r['id']] = $r['name'];
+}
+$matches = [];
+$resM = $db->query("SELECT * FROM matches ORDER BY id");
+while ($m = $resM->fetchArray(SQLITE3_ASSOC)) {
+    $matches[] = $m;
+}
+
+// Compute standings
+$stats = [];
+foreach ($teams as $tid=>$nm) {
+    $stats[$tid] = ['name'=>$nm, 'P'=>0,'W'=>0,'D'=>0,'L'=>0,'GF'=>0,'GA'=>0,'Pts'=>0];
+}
+foreach ($matches as $m) {
+    if ($m['score_home'] === null || $m['score_away'] === null) continue;
+    $h = $m['home_team']; $a = $m['away_team'];
+    $sh = (int)$m['score_home']; $sa = (int)$m['score_away'];
+    $stats[$h]['P']++; $stats[$a]['P']++;
+    $stats[$h]['GF'] += $sh; $stats[$h]['GA'] += $sa;
+    $stats[$a]['GF'] += $sa; $stats[$a]['GA'] += $sh;
+    if ($sh > $sa) {
+        $stats[$h]['W']++; $stats[$h]['Pts'] += 3; $stats[$a]['L']++;
+    } elseif ($sa > $sh) {
+        $stats[$a]['W']++; $stats[$a]['Pts'] += 3; $stats[$h]['L']++;
+    } else {
+        $stats[$h]['D']++; $stats[$a]['D']++; $stats[$h]['Pts']++; $stats[$a]['Pts']++;
+    }
+}
+
+// convert stats to sorted array
+$stand = array_values($stats);
+usort($stand, function($a, $b){
+    if ($b['Pts'] !== $a['Pts']) return $b['Pts'] - $a['Pts'];
+    $gdA = $a['GF'] - $a['GA'];
+    $gdB = $b['GF'] - $b['GA'];
+    if ($gdB !== $gdA) return $gdB - $gdA;
+    return $b['GF'] - $a['GF'];
+});
+
+// --- HTML Output ---
+?>
+<!DOCTYPE html>
+<html>
+<head><title>League Manager</title>
+<style>
+  body { font-family: sans-serif; padding: 20px; }
+  table { border-collapse: collapse; width: 100%; margin-bottom: 20px;}
+  th, td { border: 1px solid #666; padding: 5px; text-align: center; }
+  th { background: #eee; }
+  input[type=text], input[type=number] { padding:4px; }
+  .login-form { max-width: 300px; margin: 20px 0; }
+</style>
+</head>
+<body>
+
+<h1>League Manager</h1>
+
+<?php if (!is_logged_in_admin()): ?>
+  <h2>Admin Login</h2>
+  <?php if (!empty($error)) echo "<p style='color:red;'>$error</p>"; ?>
+  <form method="post" class="login-form">
+    <input type="hidden" name="action" value="login">
+    <div><input type="text" name="username" placeholder="Username" required></div>
+    <div><input type="password" name="password" placeholder="Password" required></div>
+    <div><button type="submit">Login as Admin</button></div>
+  </form>
+<?php else: ?>
+  <form method="post" style="display:inline-block;">
+    <input type="hidden" name="action" value="logout">
+    <button type="submit">Logout</button>
+  </form>
+
+  <h2>Admin Panel</h2>
+
+  <h3>Add Team</h3>
+  <form method="post">
+    <input type="hidden" name="action" value="add_team">
+    <input type="text" name="team_name" placeholder="Team name" required>
+    <button type="submit">Add Team</button>
+  </form>
+
+  <h3>Generate / Reset Schedule</h3>
+  <form method="post">
+    <input type="hidden" name="action" value="gen_sched">
+    <button type="submit">Generate Schedule</button>
+  </form>
+
+  <h3>Enter Results</h3>
+  <table>
+    <tr><th>ID</th><th>Home</th><th>Away</th><th>Home Score</th><th>Away Score</th><th>Save</th></tr>
+    <?php foreach ($matches as $m): ?>
+      <?php
+        $hname = $teams[$m['home_team']] ?? '';
+        $aname = $teams[$m['away_team']] ?? '';
+      ?>
+      <tr>
+        <form method="post">
+          <td><?= $m['id'] ?><input type="hidden" name="match_id" value="<?= $m['id'] ?>"></td>
+          <td><?= htmlspecialchars($hname) ?></td>
+          <td><?= htmlspecialchars($aname) ?></td>
+          <td><input type="number" name="score_home" min="0" value="<?= htmlspecialchars($m['score_home']) ?>"></td>
+          <td><input type="number" name="score_away" min="0" value="<?= htmlspecialchars($m['score_away']) ?>"></td>
+          <td><button type="submit" name="action" value="save_res">Save</button></td>
+        </form>
+      </tr>
+    <?php endforeach; ?>
+  </table>
+
+<?php endif; ?>
+
+<hr>
+
+<h2>Schedule</h2>
+<table>
+  <tr><th>ID</th><th>Home</th><th>Away</th><th>Score</th></tr>
+  <?php foreach ($matches as $m): ?>
+    <tr>
+      <td><?= $m['id'] ?></td>
+      <td><?= htmlspecialchars($teams[$m['home_team']] ?? '') ?></td>
+      <td><?= htmlspecialchars($teams[$m['away_team']] ?? '') ?></td>
+      <td><?php
+        if ($m['score_home'] === null || $m['score_away'] === null) {
+          echo "-";
+        } else {
+          echo "{$m['score_home']} – {$m['score_away']}";
+        }
+      ?></td>
+    </tr>
+  <?php endforeach; ?>
+</table>
+
+<h2>Standings</h2>
+<table>
+  <tr><th>Pos</th><th>Team</th><th>P</th><th>W</th><th>D</th><th>L</th><th>GF</th><th>GA</th><th>GD</th><th>Pts</th></tr>
+  <?php foreach ($stand as $i => $s): ?>
+    <tr>
+      <td><?= $i + 1 ?></td>
+      <td><?= htmlspecialchars($s['name']) ?></td>
+      <td><?= $s['P'] ?></td>
+      <td><?= $s['W'] ?></td>
+      <td><?= $s['D'] ?></td>
+      <td><?= $s['L'] ?></td>
+      <td><?= $s['GF'] ?></td>
+      <td><?= $s['GA'] ?></td>
+      <td><?= ($s['GF'] - $s['GA']) ?></td>
+      <td><?= $s['Pts'] ?></td>
+    </tr>
+  <?php endforeach; ?>
+</table>
+
+</body>
+</html>
